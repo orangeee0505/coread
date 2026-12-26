@@ -406,7 +406,11 @@ const StudyApp: React.FC = () => {
     const [readerMenuPhase, setReaderMenuPhase] = useState<'closed' | 'anim' | 'open' | 'closing'>('closed');
     const [sheetPhase, setSheetPhase] = useState<'closed' | 'open' | 'closing'>('closed');
     const [allNotesPhase, setAllNotesPhase] = useState<'closed' | 'open' | 'closing'>('closed');
-    const [pageTurnMode, setPageTurnMode] = useState<'swipe' | 'tap'>(() => (localStorage.getItem('coread-page-turn-mode') as any) || 'tap');
+    const [pageTurnMode, setPageTurnMode] = useState<'scroll' | 'swipe' | 'tap'>(() => {
+        const saved = localStorage.getItem('coread-page-turn-v2');
+        return saved === 'tap' || saved === 'swipe' ? saved : 'scroll';
+    });
+    const continuous = mode === 'reading' && pageTurnMode === 'scroll';
     const openReaderMenu = () => { setReaderMenuPhase('anim'); setTimeout(() => setReaderMenuPhase(p => p === 'anim' ? 'open' : p), 330); };
     const closeReaderMenu = () => { setReaderMenuPhase('closing'); setTimeout(() => setReaderMenuPhase(p => p === 'closing' ? 'closed' : p), 180); };
     const displayName = (from: string) => {
@@ -1353,6 +1357,63 @@ const StudyApp: React.FC = () => {
         return () => { cancelled = true; };
     }, [mode, allParas, readerContentWidth, readerSize.height, readerFontSize, activeBook?.id, activeBook?.total_paragraphs]);
 
+    function fragmentsAt(page: number) {
+        const start = pageBreaks[page - 1] || { paraIndex: 0, offset: 0 };
+        const end = page < pageBreaks.length ? pageBreaks[page] : { paraIndex: provisionalRangeRef.current?.to ?? allParas.length, offset: 0 };
+        const fragments: PageFragment[] = [];
+        for (let i = start.paraIndex; i < end.paraIndex || (i === end.paraIndex && end.offset > 0); i++) {
+            const para = allParas[i];
+            if (!para) continue;
+            const text = stripHeading(para.content);
+            const from = i === start.paraIndex ? start.offset : 0;
+            const to = i === end.paraIndex ? end.offset : text.length;
+            if (to <= from) continue;
+            fragments.push({ ...para, content: text.slice(from, to), sourceIdx: i, startOffset: from, endOffset: to, isPartialStart: from > 0, isPartialEnd: to < text.length });
+        }
+        return fragments;
+    }
+
+    // Keep only nearby pages mounted. Compensate for prepended/removed
+    // blocks so that the visible lines stay still during native scrolling.
+    const windowStart = continuous ? Math.max(1, page - 5) : page;
+    const windowEnd = continuous ? Math.min(pageBreaks.length, page + 5) : page;
+    const anchor = useRef<{number: number; top: number} | null>(null);
+    const buffer = useRef(0);
+    const readyToScroll = continuous && !readingLoading && !loading && !error && allParas.length > 0;
+    useLayoutEffect(() => {
+        const el = contentRef.current;
+        const old = anchor.current;
+        anchor.current = null;
+        if (!el || !readyToScroll) {
+            if (el && mode === 'reading') el.scrollTop = 0;
+            return;
+        }
+        const current = el.querySelector<HTMLElement>('[data-scroll-page="' + page + '"]');
+        if (!current) return;
+        const top = current.offsetTop;
+        if (old?.number === page) el.scrollTop += top - old.top;
+        else el.scrollTop = Math.max(0, top - 56);
+        buffer.current = el.scrollTop;
+    }, [readyToScroll, page, pageBreaks, activeBook?.id, mode]);
+    function trackScroll(e: React.UIEvent<HTMLDivElement>) {
+        const el = e.currentTarget;
+        if (Math.abs(el.scrollTop - buffer.current) < 1) return;
+        buffer.current = el.scrollTop;
+        const blocks = el.querySelectorAll<HTMLElement>('[data-scroll-page]');
+        let target = blocks[0];
+        for (let i = 1; i < blocks.length; i++) {
+            if (blocks[i].offsetTop > el.scrollTop + 57) break;
+            target = blocks[i];
+        }
+        if (windowEnd === pageBreaks.length && el.scrollTop + el.clientHeight >= el.scrollHeight - 1)
+            target = blocks[blocks.length - 1];
+        if (!target) return;
+        const number = Number(target.dataset.scrollPage);
+        if (number === page) return;
+        anchor.current = {number, top: target.offsetTop};
+        goPage(number - page);
+    }
+
     useEffect(() => {
         if (allParas.length === 0 || pageBreaks.length === 0) {
             setPageFragments([]);
@@ -1367,17 +1428,7 @@ const StudyApp: React.FC = () => {
             return;
         }
         const start = pageBreaks[page - 1] || { paraIndex: 0, offset: 0 };
-        const end = page < pageBreaks.length ? pageBreaks[page] : { paraIndex: allParas.length, offset: 0 };
-        const fragments: PageFragment[] = [];
-        for (let i = start.paraIndex; i < end.paraIndex || (i === end.paraIndex && end.offset > 0); i++) {
-            const para = allParas[i];
-            if (!para) continue;
-            const text = stripHeading(para.content);
-            const from = i === start.paraIndex ? start.offset : 0;
-            const to = i === end.paraIndex ? end.offset : text.length;
-            if (to <= from) continue;
-            fragments.push({ ...para, content: text.slice(from, to), sourceIdx: i, startOffset: from, endOffset: to, isPartialStart: from > 0, isPartialEnd: to < text.length });
-        }
+        const fragments = fragmentsAt(page);
         setPageFragments(fragments);
         const visibleParas = fragments.map(f => allParas[f.sourceIdx]).filter(Boolean);
         setParagraphs(visibleParas);
@@ -1787,7 +1838,7 @@ const StudyApp: React.FC = () => {
 
             {/* Content */}
             <div ref={contentRef} data-testid="reader-surface" data-display-page={page} style={{
-                flex: 1, overflow: mode === 'reading' ? 'hidden' : 'auto', position: 'relative',
+                    flex: 1, minHeight: 0, overflow: mode === 'reading' ? (continuous ? 'hidden auto' : 'hidden') : 'auto', position: 'relative', overflowAnchor: 'none',
                 padding: mode === 'reading' ? '0' : '8px 20px 32px',
                 background: mode === 'reading' ? (readerNightMode ? '#1a1a1a' : '#fffcf3') : 'transparent',
                 touchAction: mode === 'reading' ? 'pan-y' : undefined,
@@ -1795,10 +1846,11 @@ const StudyApp: React.FC = () => {
                 WebkitTapHighlightColor: mode === 'reading' ? 'transparent' : undefined,
             }} className="no-scrollbar study-scroll-container"
                 onClick={handleContentClick}
-                onTouchStart={mode === 'reading' ? (e) => {
+                    onScroll={readyToScroll ? trackScroll : undefined}
+                onTouchStart={mode === 'reading' && !continuous ? (e) => {
                     touchStart.current = { x: e.touches[0].clientX, y: e.touches[0].clientY, t: Date.now() };
                 } : undefined}
-                onTouchEnd={mode === 'reading' ? (e) => {
+                onTouchEnd={mode === 'reading' && !continuous ? (e) => {
                     if (!touchStart.current) return;
                     const dx = e.changedTouches[0].clientX - touchStart.current.x;
                     const dy = e.changedTouches[0].clientY - touchStart.current.y;
@@ -1912,7 +1964,9 @@ const StudyApp: React.FC = () => {
                             <div style={{ textAlign: 'center', padding: '40px 0', color: '#bbb', fontSize: 14 }}>这一页没有内容</div>
                         ) : (
                             <div data-page-content style={{ padding: READER_PAGE_PADDING, minHeight: pageHeight || undefined, boxSizing: 'border-box', overflow: 'hidden' }}>
-                                {pageFragments.map((frag, visibleIndex) => {
+                                    {Array.from({length: windowEnd - windowStart + 1}, (_, i) => windowStart + i).map(n => (
+                                      <div key={continuous ? n : 'single'} data-scroll-page={n} style={continuous ? {display: 'flow-root'} : undefined}>
+                                      {(continuous ? fragmentsAt(n) : pageFragments).map((frag, visibleIndex) => {
                                     const original = allParas[frag.sourceIdx] || frag;
                                     const heading = isHeading(original.content) && !frag.isPartialStart;
                                     const chapterTitle = isChapterStart(original.content) && !frag.isPartialStart;
@@ -1966,6 +2020,8 @@ const StudyApp: React.FC = () => {
                                         </div>
                                     );
                                 })}
+                                      </div>
+                                    ))}
                             </div>
                         )}
                     </>
@@ -2317,14 +2373,14 @@ const StudyApp: React.FC = () => {
                                                 <span style={{ fontSize: 13, fontWeight: 600, color: sInk, flexShrink: 0 }}>翻页</span>
                                                 <div style={{ position: 'relative', flex: 1, height: 34, borderRadius: 999, background: readerNightMode ? 'rgba(255,255,255,0.08)' : 'rgba(60,55,45,0.08)', display: 'flex' }}>
                                                     <div style={{
-                                                        position: 'absolute', top: 3, bottom: 3, width: 'calc(50% - 3px)',
-                                                        left: pageTurnMode === 'tap' ? '50%' : 3,
+                                                        position: 'absolute', top: 3, bottom: 3, width: 'calc(33.333% - 3px)',
+                                                left: pageTurnMode === 'tap' ? '66.666%' : pageTurnMode === 'swipe' ? '33.333%' : 3,
                                                         borderRadius: 999, background: readerNightMode ? '#3a3a3a' : '#fff',
                                                         boxShadow: '0 1px 6px rgba(40,35,25,0.22)',
                                                         transition: 'left .42s cubic-bezier(0.34, 1.65, 0.5, 1)',
                                                     }} />
-                                                    {([['滑动', 'swipe'], ['点按', 'tap']] as [string, string][]).map(([label, val]) => (
-                                                        <button key={label} onClick={() => { setPageTurnMode(val as any); localStorage.setItem('coread-page-turn-mode', val); }}
+                                                    {([['上下滚动', 'scroll'], ['左右滑动', 'swipe'], ['点按', 'tap']] as [string, string][]).map(([label, val]) => (
+                                                        <button key={label} onClick={() => { setPageTurnMode(val as any); localStorage.setItem('coread-page-turn-v2', val); }}
                                                             style={{
                                                                 flex: 1, position: 'relative', zIndex: 1, background: 'none', border: 'none', cursor: 'pointer',
                                                                 fontSize: 13, color: pageTurnMode === val ? sInk : sInk2,
